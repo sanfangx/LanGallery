@@ -306,6 +306,35 @@ actor SMBService {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    func testShareDirect(
+        server: SMBServer,
+        share: String,
+        path: String = "",
+        passwordOverride: String? = nil
+    ) async throws -> Int {
+        guard let url = server.smbURL else {
+            throw SMBServiceError.invalidServerURL
+        }
+        guard !share.isEmpty else {
+            throw SMBServiceError.emptyShareName
+        }
+        let password = passwordOverride ?? KeychainStore.loadPassword(for: server.id)
+        let credential: URLCredential?
+        if server.isGuest {
+            credential = URLCredential(user: "guest", password: "", persistence: .forSession)
+        } else {
+            credential = URLCredential(user: server.username, password: password, persistence: .forSession)
+        }
+        guard let manager = SMB2Manager(url: url, domain: server.domain, credential: credential) else {
+            throw SMBServiceError.invalidServerURL
+        }
+        manager.timeout = 15.0
+        try await manager.connectShare(name: share)
+        defer { manager.disconnectShare(gracefully: false, completionHandler: nil) }
+        let items = try await manager.contentsOfDirectory(atPath: SMBPath.normalize(path), recursive: false)
+        return items.count
+    }
+
     // MARK: - Directory Listing
 
     func listDirectory(

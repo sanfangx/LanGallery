@@ -13,6 +13,7 @@ struct ServerEditorSheet: View {
     @State private var isGuest = false
     @State private var username = ""
     @State private var password = ""
+    @State private var showPassword = false
     @State private var domain = ""
     @State private var defaultShare = ""
     @State private var defaultSubpath = ""
@@ -54,7 +55,22 @@ struct ServerEditorSheet: View {
                         TextField("Windows / NAS 用户名", text: $username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        SecureField("密码（安全存储在系统钥匙串）", text: $password)
+                        HStack {
+                            if showPassword {
+                                TextField("密码（本地加密保存）", text: $password)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            } else {
+                                SecureField("密码（本地加密保存）", text: $password)
+                            }
+                            Button {
+                                showPassword.toggle()
+                            } label: {
+                                Image(systemName: showPassword ? "eye.slash" : "eye")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
                         TextField("工作组 / 域（可选，通常留空）", text: $domain)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -202,12 +218,23 @@ struct ServerEditorSheet: View {
         defaultSubpath = server.defaultSubpath
     }
 
+    private func sanitizedHost(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased().hasPrefix("smb://") {
+            cleaned = String(cleaned.dropFirst(6))
+        }
+        if let slashIdx = cleaned.firstIndex(of: "/") {
+            cleaned = String(cleaned[..<slashIdx])
+        }
+        return cleaned
+    }
+
     private func buildServerDraft() -> SMBServer {
         let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 445
         return SMBServer(
             id: editingServer?.id ?? UUID(),
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+            host: sanitizedHost(host),
             port: (1...65535).contains(port) ? port : 445,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             isGuest: isGuest,
@@ -235,6 +262,22 @@ struct ServerEditorSheet: View {
                 defaultShare = shares[0].name
             }
         } catch {
+            // If IPC$ share enumeration is restricted but user specified a defaultShare, test direct share access
+            if !draft.defaultShare.isEmpty {
+                do {
+                    let count = try await SMBService.shared.testShareDirect(
+                        server: draft,
+                        share: draft.defaultShare,
+                        path: draft.defaultSubpath,
+                        passwordOverride: password
+                    )
+                    testStatusMessage = "直连共享「\(draft.defaultShare)」成功！发现 \(count) 个条目。"
+                    return
+                } catch let directError {
+                    testErrorMessage = "连接失败：\(directError.localizedDescription)"
+                    return
+                }
+            }
             testErrorMessage = "连接失败：\(error.localizedDescription)"
         }
     }
