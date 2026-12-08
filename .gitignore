@@ -1,0 +1,17 @@
+# Xcode / XcodeGen generated files
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+build/
+.build/
+.spm-packages/
+*.ipa
+*.tipa
+*.dSYM.zip
+*.dSYM
+
+# macOS / Windows clutter
+.DS_Store
+Thumbs.db
+Desktop.ini

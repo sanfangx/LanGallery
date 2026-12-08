@@ -1,0 +1,130 @@
+name: Build LanGallery (.tipa)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional display version (e.g. 1.0.1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-tipa:
+    name: Build Unsigned .tipa for TrollStore
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode environment
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Apply optional workflow version
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.version != '' }}
+        run: |
+          VERSION="${{ inputs.version }}"
+          sed -i '' "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"${VERSION}\"/" project.yml
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: .spm-packages
+          key: spm-${{ runner.os }}-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
+      - name: Resolve SwiftPM dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project LanGallery.xcodeproj \
+            -scheme LanGallery \
+            -clonedSourcePackagesDirPath .spm-packages
+
+      - name: Build unsigned Release app
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild build \
+            -project LanGallery.xcodeproj \
+            -scheme LanGallery \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            -clonedSourcePackagesDirPath .spm-packages \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            | tee build/xcodebuild.log
+
+      - name: Package .tipa for TrollStore
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LanGallery.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: LanGallery.app not found at $APP_PATH"
+            exit 1
+          fi
+
+          echo "Built app contents:"
+          ls -la "$APP_PATH"
+          if [ ! -d "$APP_PATH/Frameworks/AMSMB2.framework" ]; then
+            echo "ERROR: Expected dynamic framework AMSMB2.framework not found inside $APP_PATH/Frameworks!"
+            ls -la "$APP_PATH/Frameworks" || true
+            exit 1
+          fi
+          echo "Embedded frameworks verified:"
+          ls -la "$APP_PATH/Frameworks"
+
+          rm -rf build/Payload build/LanGallery.tipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/LanGallery.app
+          # Remove any embedded signing artifacts so TrollStore applies clean fallback entitlements & CoreTrust signing
+          find build/Payload/LanGallery.app -name "_CodeSignature" -type d -exec rm -rf {} +
+          (cd build && zip -qry LanGallery.tipa Payload)
+          ls -lh build/LanGallery.tipa
+
+      - name: Upload LanGallery.tipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanGallery-tipa
+          path: build/LanGallery.tipa
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          retention-days: 7
+
+      - name: Create GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/LanGallery.tipa
+          generate_release_notes: true

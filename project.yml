@@ -1,0 +1,83 @@
+name: LanGallery
+options:
+  bundleIdPrefix: com.langallery
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  AMSMB2:
+    url: https://github.com/amosavian/AMSMB2
+    from: 4.0.3
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: ""
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+
+targets:
+  LanGallery:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+        excludes:
+          - "**/*.md"
+          - "Resources/Info.plist"
+    dependencies:
+      - package: AMSMB2
+        embed: true
+        codeSign: false
+      - sdk: libsqlite3.tbd
+    info:
+      path: Sources/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: LanGallery
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        UIApplicationSupportsIndirectInputEvents: true
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: "LanGallery 需要访问本地网络，以自动发现并连接局域网内的 SMB 图片共享服务器。"
+        NSBonjourServices:
+          - _smb._tcp
+        NSPhotoLibraryAddUsageDescription: "LanGallery 需要访问系统相册权限，以便将您选择的原图或 GIF 动图无损保存到照片库。"
+        NSPhotoLibraryUsageDescription: "LanGallery 需要访问系统相册权限，以便将您选择的原图或 GIF 动图无损保存到照片库。"
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.langallery.smbphotos
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+        SWIFT_EMIT_LOC_STRINGS: "NO"
+
+schemes:
+  LanGallery:
+    build:
+      targets:
+        LanGallery: all
+    run:
+      config: Debug
+    archive:
+      config: Release
