@@ -206,37 +206,11 @@ struct SMBEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-// MARK: - Progress, Favorites, History
-
-struct FolderProgress: Identifiable, Codable, Hashable, Sendable {
-    let serverID: UUID
-    let share: String
-    let folderPath: String
-    let lastItemPath: String
-    let lastItemName: String
-    let lastItemIndex: Int
-    let totalItems: Int
-    let updatedAt: Date
-
-    var id: String {
-        "\(serverID.uuidString)|\(share)|\(folderPath)"
-    }
-
-    var displayFolderName: String {
-        SMBPath.displayTitle(share: share, path: folderPath)
-    }
-}
+// MARK: - Favorites
 
 struct FavoriteRecord: Identifiable, Codable, Hashable, Sendable {
     let entry: SMBEntry
     let favoritedAt: Date
-
-    var id: String { entry.id }
-}
-
-struct HistoryRecord: Identifiable, Codable, Hashable, Sendable {
-    let entry: SMBEntry
-    let viewedAt: Date
 
     var id: String { entry.id }
 }
@@ -316,6 +290,24 @@ enum MediaFilter: String, CaseIterable, Identifiable, Codable, Sendable {
         case .all: return entry.isMedia
         case .staticOnly: return entry.kind == .image
         case .gifOnly: return entry.kind == .gif
+        }
+    }
+}
+
+enum FavoriteFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case foldersOnly
+    case staticOnly
+    case gifOnly
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .foldersOnly: return "仅文件夹"
+        case .staticOnly: return "仅静态图"
+        case .gifOnly: return "仅 GIF"
         }
     }
 }

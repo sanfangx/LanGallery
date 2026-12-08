@@ -7,26 +7,28 @@ final class AppStore: ObservableObject {
     @Published private(set) var servers: [SMBServer] = []
     @Published private(set) var favoriteIDs: Set<String> = []
     @Published private(set) var favorites: [FavoriteRecord] = []
-    @Published private(set) var recentProgresses: [FolderProgress] = []
-    @Published private(set) var historyItems: [HistoryRecord] = []
     @Published private(set) var hasLoaded = false
 
     private let db = AppDatabase.shared
 
     private init() {}
 
+    var favoriteFolders: [SMBEntry] {
+        favorites.map(\.entry).filter(\.isFolder)
+    }
+
+    var favoriteMedia: [SMBEntry] {
+        favorites.map(\.entry).filter(\.isMedia)
+    }
+
     func loadInitialData() async {
         async let loadedServers = db.fetchServers()
         async let loadedFavIDs = db.fetchFavoriteIDs()
         async let loadedFavorites = db.fetchFavorites()
-        async let loadedProgress = db.fetchRecentFolderProgress(limit: 40)
-        async let loadedHistory = db.fetchHistory(limit: 200)
 
         servers = await loadedServers
         favoriteIDs = await loadedFavIDs
         favorites = await loadedFavorites
-        recentProgresses = await loadedProgress
-        historyItems = await loadedHistory
         hasLoaded = true
     }
 
@@ -52,17 +54,20 @@ final class AppStore: ObservableObject {
         servers = await db.fetchServers()
         favoriteIDs = await db.fetchFavoriteIDs()
         favorites = await db.fetchFavorites()
-        recentProgresses = await db.fetchRecentFolderProgress(limit: 40)
-        historyItems = await db.fetchHistory(limit: 200)
     }
 
-    // MARK: - Favorites
+    // MARK: - Favorites (Folders & Media)
 
     func isFavorite(_ entry: SMBEntry) -> Bool {
         favoriteIDs.contains(entry.id)
     }
 
-    func toggleFavorite(_ entry: SMBEntry) {
+    func isFavorite(id: String) -> Bool {
+        favoriteIDs.contains(id)
+    }
+
+    @discardableResult
+    func toggleFavorite(_ entry: SMBEntry) -> Bool {
         let nextState = !favoriteIDs.contains(entry.id)
         if nextState {
             favoriteIDs.insert(entry.id)
@@ -73,53 +78,6 @@ final class AppStore: ObservableObject {
             await db.setFavorite(entry, isFavorite: nextState)
             favorites = await db.fetchFavorites()
         }
-    }
-
-    // MARK: - History & Resume Progress
-
-    func recordViewed(
-        entry: SMBEntry,
-        folderPath: String? = nil,
-        itemIndex: Int? = nil,
-        totalItems: Int? = nil
-    ) {
-        Task {
-            await db.recordHistory(entry: entry)
-            if let folderPath, let itemIndex, let totalItems, totalItems > 0 {
-                let progress = FolderProgress(
-                    serverID: entry.serverID,
-                    share: entry.share,
-                    folderPath: SMBPath.normalize(folderPath),
-                    lastItemPath: entry.path,
-                    lastItemName: entry.name,
-                    lastItemIndex: itemIndex,
-                    totalItems: totalItems,
-                    updatedAt: Date()
-                )
-                await db.saveFolderProgress(progress)
-                recentProgresses = await db.fetchRecentFolderProgress(limit: 40)
-            }
-            historyItems = await db.fetchHistory(limit: 200)
-        }
-    }
-
-    func fetchFolderProgress(serverID: UUID, share: String, folderPath: String) async -> FolderProgress? {
-        await db.fetchFolderProgress(serverID: serverID, share: share, folderPath: folderPath)
-    }
-
-    func deleteFolderProgress(_ progress: FolderProgress) async {
-        await db.deleteFolderProgress(id: progress.id)
-        recentProgresses = await db.fetchRecentFolderProgress(limit: 40)
-    }
-
-    func deleteHistoryItem(_ record: HistoryRecord) async {
-        await db.deleteHistoryItem(entryID: record.entry.id)
-        historyItems = await db.fetchHistory(limit: 200)
-    }
-
-    func clearHistory() async {
-        await db.clearHistory()
-        recentProgresses = []
-        historyItems = []
+        return nextState
     }
 }

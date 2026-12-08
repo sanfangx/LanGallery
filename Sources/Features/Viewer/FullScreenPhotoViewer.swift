@@ -8,7 +8,6 @@ struct FullScreenPhotoViewer: View {
 
     let items: [SMBEntry]
     let initialIndex: Int
-    let folderPathForProgress: String?
 
     @StateObject private var pagerBridge = PhotoPagerControllerBridge()
     @State private var currentIndex: Int
@@ -19,11 +18,10 @@ struct FullScreenPhotoViewer: View {
     @State private var isSaving = false
     @State private var toastText: String?
 
-    init(items: [SMBEntry], initialIndex: Int, folderPathForProgress: String? = nil) {
+    init(items: [SMBEntry], initialIndex: Int) {
         self.items = items
         let clamped = min(max(initialIndex, 0), max(items.count - 1, 0))
         self.initialIndex = clamped
-        self.folderPathForProgress = folderPathForProgress
         _currentIndex = State(initialValue: clamped)
     }
 
@@ -41,7 +39,6 @@ struct FullScreenPhotoViewer: View {
                 bridge: pagerBridge,
                 onPageChanged: { newIndex in
                     currentIndex = newIndex
-                    recordCurrentViewed(index: newIndex)
                 },
                 onToggleChrome: {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -81,9 +78,6 @@ struct FullScreenPhotoViewer: View {
             }
         }
         .statusBarHidden(!showChrome)
-        .onAppear {
-            recordCurrentViewed(index: currentIndex)
-        }
         .sheet(isPresented: $showingInfoSheet) {
             if let entry = currentEntry {
                 PhotoInfoSheet(
@@ -179,12 +173,10 @@ struct FullScreenPhotoViewer: View {
                     onScrubSettled: { idx in
                         currentIndex = idx
                         pagerBridge.jumpTo(index: idx, deferFullLoad: false)
-                        recordCurrentViewed(index: idx)
                     },
                     onTapIndex: { idx in
                         currentIndex = idx
                         pagerBridge.jumpTo(index: idx, deferFullLoad: false)
-                        recordCurrentViewed(index: idx)
                     }
                 )
                 .frame(height: 50)
@@ -256,17 +248,6 @@ struct FullScreenPhotoViewer: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea(edges: .bottom)
-        )
-    }
-
-    private func recordCurrentViewed(index: Int) {
-        guard items.indices.contains(index) else { return }
-        let entry = items[index]
-        store.recordViewed(
-            entry: entry,
-            folderPath: folderPathForProgress,
-            itemIndex: folderPathForProgress != nil ? index : nil,
-            totalItems: folderPathForProgress != nil ? items.count : nil
         )
     }
 

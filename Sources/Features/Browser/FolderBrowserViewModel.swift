@@ -13,10 +13,9 @@ final class FolderBrowserViewModel: ObservableObject {
     @Published private(set) var filteredMedia: [SMBEntry] = []
     @Published private(set) var filteredGIFCount: Int = 0
 
+    /// Keyed by `folder.id` for collision-free cover & count lookup.
     @Published private(set) var folderCovers: [String: SMBEntry] = [:]
     @Published private(set) var folderChildCounts: [String: Int] = [:]
-    @Published private(set) var savedProgress: FolderProgress?
-    @Published var isResumeBannerDismissed = false
 
     @Published var sortOption: SortOption {
         didSet { recomputeFilteredLists() }
@@ -36,7 +35,7 @@ final class FolderBrowserViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
 
     private var syncTask: Task<Void, Never>?
-    private var coverPeekTask: Task<Void, Never>?
+    private var coverTask: Task<Void, Never>?
 
     init(server: SMBServer, share: String, path: String) {
         self.server = server
@@ -47,16 +46,29 @@ final class FolderBrowserViewModel: ObservableObject {
 
     deinit {
         syncTask?.cancel()
-        coverPeekTask?.cancel()
+        coverTask?.cancel()
     }
 
     var displayTitle: String {
         SMBPath.displayTitle(share: share, path: path)
     }
 
-    func cancelBackgroundCoverPeeks() {
-        coverPeekTask?.cancel()
-        coverPeekTask = nil
+    var currentFolderEntry: SMBEntry {
+        SMBEntry(
+            serverID: server.id,
+            share: share,
+            path: path,
+            parentPath: SMBPath.parent(of: path),
+            name: displayTitle,
+            kind: .folder,
+            fileSize: 0,
+            modifiedAt: Date()
+        )
+    }
+
+    func cancelBackgroundCoverLoading() {
+        coverTask?.cancel()
+        coverTask = nil
     }
 
     private func recomputeFilteredLists() {
@@ -86,7 +98,7 @@ final class FolderBrowserViewModel: ObservableObject {
     }
 
     func loadInitial() async {
-        // 1. Instant SQLite cache render
+        // 1. Instant SQLite cache render + immediately prioritize cached folder covers
         if !includeSubfolders {
             let cached = await AppDatabase.shared.fetchCachedEntries(
                 serverID: server.id,
@@ -96,25 +108,18 @@ final class FolderBrowserViewModel: ObservableObject {
             if !cached.isEmpty {
                 rawEntries = cached
                 hasLoadedOnce = true
-                await loadCachedFolderMetadata(for: cached.filter(\.isFolder))
+                await prioritizeFolderCovers(for: filteredFolders, allowRemoteDiscovery: false)
             }
         }
 
-        // 2. Load saved resume-reading progress
-        savedProgress = await AppDatabase.shared.fetchFolderProgress(
-            serverID: server.id,
-            share: share,
-            folderPath: path
-        )
-
-        // 3. Live SMB sync
+        // 2. Live SMB sync
         await syncFromSMB()
     }
 
     func toggleIncludeSubfolders(_ newValue: Bool) {
         guard includeSubfolders != newValue else { return }
         includeSubfolders = newValue
-        cancelBackgroundCoverPeeks()
+        cancelBackgroundCoverLoading()
         syncTask?.cancel()
         syncTask = Task {
             await syncFromSMB()
@@ -147,9 +152,7 @@ final class FolderBrowserViewModel: ObservableObject {
                     share: share,
                     parentPath: path
                 )
-                let subFolders = liveEntries.filter(\.isFolder)
-                await loadCachedFolderMetadata(for: subFolders)
-                scheduleSequentialCoverPeeks(for: subFolders)
+                await prioritizeFolderCovers(for: filteredFolders, allowRemoteDiscovery: true)
             }
         } catch is CancellationError {
             return
@@ -162,76 +165,129 @@ final class FolderBrowserViewModel: ObservableObject {
         }
     }
 
-    func refreshSavedProgress() async {
-        savedProgress = await AppDatabase.shared.fetchFolderProgress(
-            serverID: server.id,
-            share: share,
-            folderPath: path
-        )
-    }
+    /// Loads cached folder covers immediately and discovers/pre-warms uncached folder covers
+    /// concurrently at `.high` priority ahead of regular grid thumbnails.
+    private func prioritizeFolderCovers(for folders: [SMBEntry], allowRemoteDiscovery: Bool) async {
+        guard !folders.isEmpty else { return }
 
-    private func loadCachedFolderMetadata(for folders: [SMBEntry]) async {
+        var uncachedFolders: [SMBEntry] = []
+        var coversToPrewarm: [SMBEntry] = []
+
         for folder in folders {
-            if let cover = await AppDatabase.shared.fetchFirstCachedMedia(
+            if let cachedCover = await AppDatabase.shared.fetchFirstCachedMedia(
                 serverID: server.id,
                 share: share,
                 folderPath: folder.path
             ) {
-                folderCovers[folder.path] = cover
+                folderCovers[folder.id] = cachedCover
+                if MediaPipeline.shared.cachedMemoryThumbnail(for: cachedCover) == nil {
+                    coversToPrewarm.append(cachedCover)
+                }
+            } else {
+                uncachedFolders.append(folder)
             }
+
             if let count = await AppDatabase.shared.cachedChildCount(
                 serverID: server.id,
                 share: share,
                 folderPath: folder.path
             ) {
-                folderChildCounts[folder.path] = count
+                folderChildCounts[folder.id] = count
             }
         }
-    }
 
-    /// Sequentially peeks up to 6 uncached subfolders at `.low` priority so active navigation is never blocked.
-    private func scheduleSequentialCoverPeeks(for folders: [SMBEntry]) {
-        cancelBackgroundCoverPeeks()
-        let uncached = Array(folders.filter { folderCovers[$0.path] == nil }.prefix(6))
-        guard !uncached.isEmpty else { return }
+        guard allowRemoteDiscovery || !coversToPrewarm.isEmpty else { return }
 
+        cancelBackgroundCoverLoading()
         let targetServer = server
         let targetShare = share
+        let prewarmList = coversToPrewarm
+        let pendingFolders = uncachedFolders
 
-        coverPeekTask = Task.detached(priority: .utility) { [weak self] in
-            for folder in uncached {
-                if Task.isCancelled { return }
-                guard let children = try? await SMBService.shared.listDirectory(
-                    server: targetServer,
-                    share: targetShare,
-                    path: folder.path,
-                    recursive: false,
-                    priority: .low
-                ) else {
-                    if Task.isCancelled { return }
-                    continue
-                }
-                if Task.isCancelled { return }
-
-                await AppDatabase.shared.replaceCachedEntries(
-                    children,
-                    serverID: targetServer.id,
-                    share: targetShare,
-                    parentPath: folder.path
-                )
-
-                let firstMedia = children
-                    .filter(\.isMedia)
-                    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                    .first
-                let totalCount = children.count
-
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.folderChildCounts[folder.path] = totalCount
-                    if let firstMedia {
-                        self.folderCovers[folder.path] = firstMedia
+        coverTask = Task { [weak self] in
+            // 1. Pre-warm already-known folder cover thumbnails first at `.high` priority
+            await withTaskGroup(of: Void.self) { group in
+                let maxConcurrent = 3
+                var index = 0
+                for _ in 0..<min(maxConcurrent, prewarmList.count) {
+                    let cover = prewarmList[index]
+                    index += 1
+                    group.addTask {
+                        _ = try? await MediaPipeline.shared.thumbnail(
+                            for: cover,
+                            server: targetServer,
+                            priority: .high
+                        )
                     }
+                }
+                while await group.next() != nil {
+                    if Task.isCancelled { break }
+                    if index < prewarmList.count {
+                        let cover = prewarmList[index]
+                        index += 1
+                        group.addTask {
+                            _ = try? await MediaPipeline.shared.thumbnail(
+                                for: cover,
+                                server: targetServer,
+                                priority: .high
+                            )
+                        }
+                    }
+                }
+            }
+
+            guard allowRemoteDiscovery, !pendingFolders.isEmpty, !Task.isCancelled else { return }
+
+            // 2. Concurrently discover uncached folder covers (up to 3 parallel data-slot workers)
+            await withTaskGroup(of: (String, SMBEntry?, Int)?.self) { group in
+                let maxConcurrent = 3
+                var nextIdx = 0
+
+                func enqueueNext() {
+                    guard nextIdx < pendingFolders.count, !Task.isCancelled else { return }
+                    let folder = pendingFolders[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        if Task.isCancelled { return nil }
+                        guard let result = try? await SMBService.shared.discoverFolderCover(
+                            server: targetServer,
+                            share: targetShare,
+                            folderPath: folder.path
+                        ) else { return nil }
+                        if Task.isCancelled { return nil }
+
+                        await AppDatabase.shared.replaceCachedEntries(
+                            result.directChildren,
+                            serverID: targetServer.id,
+                            share: targetShare,
+                            parentPath: folder.path
+                        )
+
+                        // Decode cover thumbnail at `.high` priority before/as card renders
+                        if let cover = result.cover {
+                            _ = try? await MediaPipeline.shared.thumbnail(
+                                for: cover,
+                                server: targetServer,
+                                priority: .high
+                            )
+                        }
+                        if Task.isCancelled { return nil }
+                        return (folder.id, result.cover, result.directChildren.count)
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrent, pendingFolders.count) {
+                    enqueueNext()
+                }
+                while let outcome = await group.next() {
+                    if Task.isCancelled { break }
+                    if let self, let (folderID, cover, count) = outcome {
+                        self.folderChildCounts[folderID] = count
+                        if let cover {
+                            self.folderCovers[folderID] = cover
+                        }
+                    }
+                    enqueueNext()
                 }
             }
         }

@@ -5,13 +5,14 @@ import UIKit
 
 struct MediaGridCollectionView: UIViewControllerRepresentable {
     let folders: [SMBEntry]
+    /// Keyed by `folder.id`.
     let folderCovers: [String: SMBEntry]
+    /// Keyed by `folder.id`.
     let folderChildCounts: [String: Int]
     let mediaItems: [SMBEntry]
     let favoriteIDs: Set<String>
     let serverResolver: (UUID) -> SMBServer?
     @Binding var columns: Int
-    @Binding var scrollToEntryID: String?
 
     let onSelectFolder: (SMBEntry) -> Void
     let onSelectMedia: (Int, SMBEntry) -> Void
@@ -51,13 +52,6 @@ struct MediaGridCollectionView: UIViewControllerRepresentable {
             mediaItems: mediaItems,
             favoriteIDs: favoriteIDs
         )
-
-        if let targetID = scrollToEntryID {
-            DispatchQueue.main.async {
-                uiViewController.scrollToMedia(entryID: targetID)
-                scrollToEntryID = nil
-            }
-        }
     }
 }
 
@@ -150,10 +144,17 @@ final class MediaGridViewController: UIViewController {
                     withReuseIdentifier: FolderCardCell.reuseID,
                     for: indexPath
                 ) as! FolderCardCell
-                let cover = self.folderCovers[folder.path]
-                let count = self.folderChildCounts[folder.path]
+                let cover = self.folderCovers[folder.id]
+                let count = self.folderChildCounts[folder.id]
                 let server = self.serverResolver?(folder.serverID)
-                cell.configure(folder: folder, coverEntry: cover, childCount: count, server: server)
+                let isFav = self.favoriteIDs.contains(folder.id)
+                cell.configure(
+                    folder: folder,
+                    coverEntry: cover,
+                    childCount: count,
+                    server: server,
+                    isFavorite: isFav
+                )
                 return cell
 
             case .media(let media):
@@ -198,18 +199,20 @@ final class MediaGridViewController: UIViewController {
         self.favoriteIDs = favoriteIDs
         self.hasAppliedInitialSnapshot = true
 
+        let changedFavIDs = oldFavs.symmetricDifference(favoriteIDs)
+
         // Fast path: only covers, counts, or favorite badges changed (avoid rebuilding 10k snapshot!)
         if listsUnchanged {
             var toReconfigure: [GridItem] = []
             for folder in folders {
-                if oldCovers[folder.path] != folderCovers[folder.path]
-                    || oldCounts[folder.path] != folderChildCounts[folder.path] {
+                if oldCovers[folder.id] != folderCovers[folder.id]
+                    || oldCounts[folder.id] != folderChildCounts[folder.id]
+                    || changedFavIDs.contains(folder.id) {
                     toReconfigure.append(.folder(folder))
                 }
             }
-            if oldFavs != favoriteIDs {
-                let changed = oldFavs.symmetricDifference(favoriteIDs)
-                for item in mediaItems where changed.contains(item.id) {
+            if !changedFavIDs.isEmpty {
+                for item in mediaItems where changedFavIDs.contains(item.id) {
                     toReconfigure.append(.media(item))
                 }
             }
@@ -230,11 +233,11 @@ final class MediaGridViewController: UIViewController {
             snapshot.appendItems(mediaItems.map { .media($0) }, toSection: .media)
         }
 
-        // Reconfigure any already-present folder cards whose cover/count updated alongside list changes
         var toReconfigure: [GridItem] = []
         for folder in folders {
-            if oldCovers[folder.path] != folderCovers[folder.path]
-                || oldCounts[folder.path] != folderChildCounts[folder.path] {
+            if oldCovers[folder.id] != folderCovers[folder.id]
+                || oldCounts[folder.id] != folderChildCounts[folder.id]
+                || changedFavIDs.contains(folder.id) {
                 toReconfigure.append(.folder(folder))
             }
         }
@@ -251,26 +254,6 @@ final class MediaGridViewController: UIViewController {
         columns = clamped
         guard isViewLoaded else { return }
         collectionView.setCollectionViewLayout(makeLayout(columns: clamped), animated: animated)
-    }
-
-    func scrollToMedia(entryID: String) {
-        guard let item = mediaItems.first(where: { $0.id == entryID || $0.path == entryID }),
-              let indexPath = dataSource.indexPath(for: .media(item)) else {
-            return
-        }
-        collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            if let cell = self?.collectionView.cellForItem(at: indexPath) {
-                UIView.animate(withDuration: 0.18, animations: {
-                    cell.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
-                }) { _ in
-                    UIView.animate(withDuration: 0.22) {
-                        cell.transform = .identity
-                    }
-                }
-            }
-        }
     }
 
     private func makeLayout(columns: Int) -> UICollectionViewCompositionalLayout {
@@ -373,7 +356,7 @@ final class MediaGridViewController: UIViewController {
     }
 }
 
-// MARK: - Delegate & Context Menu
+// MARK: - Delegate & Context Menu (Folders & Media)
 
 extension MediaGridViewController: UICollectionViewDelegate {
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
@@ -397,49 +380,80 @@ extension MediaGridViewController: UICollectionViewDelegate {
         contextMenuConfigurationForItemAt indexPath: IndexPath,
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
-        guard case .media(let media) = dataSource.itemIdentifier(for: indexPath) else {
+        guard let item = dataSource.itemIdentifier(for: indexPath) else {
             return nil
         }
-        let isFav = favoriteIDs.contains(media.id)
 
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            let openAction = UIAction(title: "查看大图", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")) { _ in
-                if let idx = self?.mediaItems.firstIndex(of: media) {
-                    self?.onSelectMedia?(idx, media)
+        switch item {
+        case .folder(let folder):
+            let isFav = favoriteIDs.contains(folder.id)
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                let openAction = UIAction(title: "打开文件夹", image: UIImage(systemName: "folder")) { _ in
+                    self?.onSelectFolder?(folder)
                 }
+                let favAction = UIAction(
+                    title: isFav ? "取消收藏文件夹" : "收藏文件夹",
+                    image: UIImage(systemName: isFav ? "heart.slash" : "heart")
+                ) { _ in
+                    self?.onToggleFavorite?(folder)
+                }
+                return UIMenu(title: folder.name, children: [openAction, favAction])
             }
-            let favAction = UIAction(
-                title: isFav ? "取消收藏" : "加入收藏",
-                image: UIImage(systemName: isFav ? "heart.slash" : "heart")
-            ) { _ in
-                self?.onToggleFavorite?(media)
+
+        case .media(let media):
+            let isFav = favoriteIDs.contains(media.id)
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                let openAction = UIAction(title: "查看大图", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")) { _ in
+                    if let idx = self?.mediaItems.firstIndex(of: media) {
+                        self?.onSelectMedia?(idx, media)
+                    }
+                }
+                let favAction = UIAction(
+                    title: isFav ? "取消收藏" : "加入收藏",
+                    image: UIImage(systemName: isFav ? "heart.slash" : "heart")
+                ) { _ in
+                    self?.onToggleFavorite?(media)
+                }
+                let saveAction = UIAction(
+                    title: media.isGIF ? "保存 GIF 到相册" : "保存原图到相册",
+                    image: UIImage(systemName: "square.and.arrow.down")
+                ) { _ in
+                    self?.onSaveMedia?(media)
+                }
+                return UIMenu(title: media.name, children: [openAction, favAction, saveAction])
             }
-            let saveAction = UIAction(
-                title: media.isGIF ? "保存 GIF 到相册" : "保存原图到相册",
-                image: UIImage(systemName: "square.and.arrow.down")
-            ) { _ in
-                self?.onSaveMedia?(media)
-            }
-            return UIMenu(title: media.name, children: [openAction, favAction, saveAction])
         }
     }
 }
 
-// MARK: - Prefetching
+// MARK: - Prefetching (Folder Covers at High Priority, Media at Low Priority)
 
 extension MediaGridViewController: UICollectionViewDataSourcePrefetching {
     func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
         for indexPath in indexPaths {
             guard prefetchTasks[indexPath] == nil,
-                  case .media(let media) = dataSource.itemIdentifier(for: indexPath) else {
+                  let item = dataSource.itemIdentifier(for: indexPath) else {
                 continue
             }
-            if MediaPipeline.shared.cachedMemoryThumbnail(for: media) != nil {
-                continue
-            }
-            let server = serverResolver?(media.serverID)
-            prefetchTasks[indexPath] = Task.detached(priority: .utility) {
-                _ = try? await MediaPipeline.shared.thumbnail(for: media, server: server, priority: .low)
+            switch item {
+            case .folder(let folder):
+                guard let cover = folderCovers[folder.id],
+                      MediaPipeline.shared.cachedMemoryThumbnail(for: cover) == nil else {
+                    continue
+                }
+                let server = serverResolver?(cover.serverID)
+                prefetchTasks[indexPath] = Task.detached(priority: .userInitiated) {
+                    _ = try? await MediaPipeline.shared.thumbnail(for: cover, server: server, priority: .high)
+                }
+
+            case .media(let media):
+                if MediaPipeline.shared.cachedMemoryThumbnail(for: media) != nil {
+                    continue
+                }
+                let server = serverResolver?(media.serverID)
+                prefetchTasks[indexPath] = Task.detached(priority: .utility) {
+                    _ = try? await MediaPipeline.shared.thumbnail(for: media, server: server, priority: .low)
+                }
             }
         }
     }
@@ -451,7 +465,7 @@ extension MediaGridViewController: UICollectionViewDataSourcePrefetching {
     }
 }
 
-// MARK: - Subfolder Card Cell
+// MARK: - Subfolder Card Cell (High-Priority Cover + Favorite Heart Badge)
 
 private final class FolderCardCell: UICollectionViewCell {
     static let reuseID = "FolderCardCell"
@@ -461,6 +475,8 @@ private final class FolderCardCell: UICollectionViewCell {
     private let gradientLayer = CAGradientLayer()
     private let titleLabel = UILabel()
     private let countLabel = UILabel()
+    private let favBadgeBg = UIView()
+    private let favIcon = UIImageView()
     private var loadTask: Task<Void, Never>?
     private var currentCoverKey: String?
 
@@ -499,6 +515,18 @@ private final class FolderCardCell: UICollectionViewCell {
         countLabel.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(countLabel)
 
+        favBadgeBg.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        favBadgeBg.layer.cornerRadius = 12
+        favBadgeBg.translatesAutoresizingMaskIntoConstraints = false
+        favBadgeBg.isHidden = true
+        contentView.addSubview(favBadgeBg)
+
+        favIcon.image = UIImage(systemName: "heart.fill")
+        favIcon.tintColor = .systemRed
+        favIcon.contentMode = .scaleAspectFit
+        favIcon.translatesAutoresizingMaskIntoConstraints = false
+        favBadgeBg.addSubview(favIcon)
+
         NSLayoutConstraint.activate([
             coverImageView.topAnchor.constraint(equalTo: contentView.topAnchor),
             coverImageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
@@ -509,6 +537,16 @@ private final class FolderCardCell: UICollectionViewCell {
             fallbackIconView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor, constant: -14),
             fallbackIconView.widthAnchor.constraint(equalToConstant: 44),
             fallbackIconView.heightAnchor.constraint(equalToConstant: 44),
+
+            favBadgeBg.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            favBadgeBg.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+            favBadgeBg.widthAnchor.constraint(equalToConstant: 24),
+            favBadgeBg.heightAnchor.constraint(equalToConstant: 24),
+
+            favIcon.centerXAnchor.constraint(equalTo: favBadgeBg.centerXAnchor),
+            favIcon.centerYAnchor.constraint(equalTo: favBadgeBg.centerYAnchor),
+            favIcon.widthAnchor.constraint(equalToConstant: 13),
+            favIcon.heightAnchor.constraint(equalToConstant: 13),
 
             countLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
             countLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -10),
@@ -536,10 +574,19 @@ private final class FolderCardCell: UICollectionViewCell {
         currentCoverKey = nil
         coverImageView.image = nil
         fallbackIconView.isHidden = false
+        favBadgeBg.isHidden = true
     }
 
-    func configure(folder: SMBEntry, coverEntry: SMBEntry?, childCount: Int?, server: SMBServer?) {
+    func configure(
+        folder: SMBEntry,
+        coverEntry: SMBEntry?,
+        childCount: Int?,
+        server: SMBServer?,
+        isFavorite: Bool
+    ) {
         titleLabel.text = folder.name
+        favBadgeBg.isHidden = !isFavorite
+
         if let childCount {
             countLabel.text = "\(childCount) 项"
         } else {
@@ -567,11 +614,18 @@ private final class FolderCardCell: UICollectionViewCell {
 
         coverImageView.image = nil
         fallbackIconView.isHidden = false
-        loadTask = Task { [weak self] in
-            let image = try? await MediaPipeline.shared.thumbnail(for: coverEntry, server: server, priority: .low)
+        // Always load folder cover at `.high` priority ahead of regular grid thumbnails
+        loadTask = Task(priority: .userInitiated) { [weak self] in
+            let image = try? await MediaPipeline.shared.thumbnail(
+                for: coverEntry,
+                server: server,
+                priority: .high
+            )
             guard !Task.isCancelled, let self, self.currentCoverKey == newKey else { return }
             if let image {
-                self.coverImageView.image = image
+                UIView.transition(with: self.coverImageView, duration: 0.14, options: .transitionCrossDissolve) {
+                    self.coverImageView.image = image
+                }
                 self.fallbackIconView.isHidden = true
             }
         }

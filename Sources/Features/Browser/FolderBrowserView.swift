@@ -1,10 +1,10 @@
 import SwiftUI
+import UIKit
 
 struct ViewerPresentation: Identifiable {
     let id = UUID()
     let items: [SMBEntry]
     let initialIndex: Int
-    let folderPathForProgress: String?
 }
 
 struct FolderBrowserView: View {
@@ -13,31 +13,23 @@ struct FolderBrowserView: View {
     @ObservedObject private var settings = AppSettings.shared
     @StateObject private var viewModel: FolderBrowserViewModel
 
-    let initialHighlightPath: String?
-
     @State private var viewerPresentation: ViewerPresentation?
-    @State private var scrollTargetID: String?
-    @State private var didApplyInitialHighlight = false
     @State private var toastMessage: String?
 
-    init(server: SMBServer, share: String, path: String, initialHighlightPath: String? = nil) {
-        self.initialHighlightPath = initialHighlightPath
+    init(server: SMBServer, share: String, path: String) {
         _viewModel = StateObject(
             wrappedValue: FolderBrowserViewModel(server: server, share: share, path: path)
         )
     }
 
+    private var isCurrentFolderFavorited: Bool {
+        store.isFavorite(viewModel.currentFolderEntry)
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
-                if let progress = viewModel.savedProgress,
-                   !viewModel.isResumeBannerDismissed,
-                   !viewModel.filteredMedia.isEmpty {
-                    resumeBanner(progress)
-                }
-
                 statusHeaderBar
-
                 contentBody
             }
 
@@ -49,13 +41,27 @@ struct FolderBrowserView: View {
         }
         .navigationTitle(viewModel.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $viewModel.searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索当前目录图片或文件夹")
+        .searchable(
+            text: $viewModel.searchText,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "搜索当前目录图片或文件夹"
+        )
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if viewModel.isSyncing {
                     ProgressView()
                         .scaleEffect(0.85)
                 }
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    let isNowFav = store.toggleFavorite(viewModel.currentFolderEntry)
+                    showToast(isNowFav ? "已收藏当前文件夹" : "已取消收藏文件夹")
+                } label: {
+                    Image(systemName: isCurrentFolderFavorited ? "heart.fill" : "heart")
+                        .foregroundStyle(isCurrentFolderFavorited ? Color.red : Color.accentColor)
+                }
+                .accessibilityLabel(isCurrentFolderFavorited ? "取消收藏文件夹" : "收藏当前文件夹")
 
                 Menu {
                     Picker("筛选类型", selection: $viewModel.mediaFilter) {
@@ -99,21 +105,14 @@ struct FolderBrowserView: View {
         }
         .task {
             await viewModel.loadInitial()
-            applyInitialHighlightIfNeeded()
         }
         .onDisappear {
-            viewModel.cancelBackgroundCoverPeeks()
+            viewModel.cancelBackgroundCoverLoading()
         }
-        .onChange(of: viewModel.rawEntries.count) { _ in
-            applyInitialHighlightIfNeeded()
-        }
-        .fullScreenCover(item: $viewerPresentation, onDismiss: {
-            Task { await viewModel.refreshSavedProgress() }
-        }) { presentation in
+        .fullScreenCover(item: $viewerPresentation) { presentation in
             FullScreenPhotoViewer(
                 items: presentation.items,
-                initialIndex: presentation.initialIndex,
-                folderPathForProgress: presentation.folderPathForProgress
+                initialIndex: presentation.initialIndex
             )
             .environmentObject(store)
         }
@@ -174,27 +173,30 @@ struct FolderBrowserView: View {
                 favoriteIDs: store.favoriteIDs,
                 serverResolver: { _ in viewModel.server },
                 columns: $settings.gridColumns,
-                scrollToEntryID: $scrollTargetID,
                 onSelectFolder: { folder in
-                    viewModel.cancelBackgroundCoverPeeks()
+                    viewModel.cancelBackgroundCoverLoading()
                     openLibraryRoute(
                         .folder(
                             server: viewModel.server,
                             share: viewModel.share,
-                            path: folder.path,
-                            initialHighlightPath: nil
+                            path: folder.path
                         )
                     )
                 },
                 onSelectMedia: { index, _ in
                     viewerPresentation = ViewerPresentation(
                         items: media,
-                        initialIndex: index,
-                        folderPathForProgress: viewModel.includeSubfolders ? nil : viewModel.path
+                        initialIndex: index
                     )
                 },
                 onToggleFavorite: { entry in
-                    store.toggleFavorite(entry)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    let isNowFav = store.toggleFavorite(entry)
+                    if entry.isFolder {
+                        showToast(isNowFav ? "已收藏文件夹「\(entry.name)」" : "已取消收藏文件夹")
+                    } else {
+                        showToast(isNowFav ? "已加入收藏" : "已移出收藏")
+                    }
                 },
                 onSaveMedia: { entry in
                     saveFromContextMenu(entry)
@@ -258,70 +260,6 @@ struct FolderBrowserView: View {
             }
         }
         return parts.isEmpty ? "/\(viewModel.share)/\(viewModel.path)" : parts.joined(separator: " · ")
-    }
-
-    private func resumeBanner(_ progress: FolderProgress) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "bookmark.fill")
-                .foregroundStyle(.tint)
-                .font(.subheadline)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text("上次看到第 \(progress.lastItemIndex + 1) 张")
-                    .font(.caption.weight(.semibold))
-                Text(progress.lastItemName)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer()
-
-            Button("继续") {
-                jumpToProgress(progress)
-            }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
-
-            Button {
-                withAnimation { viewModel.isResumeBannerDismissed = true }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-                    .padding(6)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.1))
-    }
-
-    private func jumpToProgress(_ progress: FolderProgress) {
-        let media = viewModel.filteredMedia
-        if let idx = media.firstIndex(where: { $0.path == progress.lastItemPath }) {
-            scrollTargetID = media[idx].id
-            viewerPresentation = ViewerPresentation(
-                items: media,
-                initialIndex: idx,
-                folderPathForProgress: viewModel.includeSubfolders ? nil : viewModel.path
-            )
-        } else {
-            showToast("上次浏览的图片不在当前筛选结果中")
-        }
-    }
-
-    private func applyInitialHighlightIfNeeded() {
-        guard !didApplyInitialHighlight,
-              let targetPath = initialHighlightPath,
-              !viewModel.filteredMedia.isEmpty else {
-            return
-        }
-        if let found = viewModel.filteredMedia.first(where: { $0.path == targetPath }) {
-            didApplyInitialHighlight = true
-            scrollTargetID = found.id
-        }
     }
 
     private func saveFromContextMenu(_ entry: SMBEntry) {

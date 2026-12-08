@@ -63,20 +63,6 @@ actor AppDatabase {
         """)
 
         exec("""
-        CREATE TABLE IF NOT EXISTS folder_progress (
-            id TEXT PRIMARY KEY,
-            server_id TEXT NOT NULL,
-            share TEXT NOT NULL,
-            folder_path TEXT NOT NULL,
-            last_item_path TEXT NOT NULL,
-            last_item_name TEXT NOT NULL,
-            last_item_index INTEGER NOT NULL,
-            total_items INTEGER NOT NULL,
-            updated_at REAL NOT NULL
-        );
-        """)
-
-        exec("""
         CREATE TABLE IF NOT EXISTS favorites (
             entry_id TEXT PRIMARY KEY,
             entry_json TEXT NOT NULL,
@@ -84,13 +70,9 @@ actor AppDatabase {
         );
         """)
 
-        exec("""
-        CREATE TABLE IF NOT EXISTS history_items (
-            entry_id TEXT PRIMARY KEY,
-            entry_json TEXT NOT NULL,
-            viewed_at REAL NOT NULL
-        );
-        """)
+        // Clean up legacy history / resume-reading tables if upgrading from older builds
+        exec("DROP TABLE IF EXISTS folder_progress;")
+        exec("DROP TABLE IF EXISTS history_items;")
     }
 
     // MARK: - Servers
@@ -152,14 +134,12 @@ actor AppDatabase {
     }
 
     func deleteServer(id: UUID) {
-        guard let db else { return }
+        guard db != nil else { return }
         let idStr = id.uuidString
         runDelete("DELETE FROM servers WHERE id = ?;", binds: [idStr])
         runDelete("DELETE FROM directory_entries WHERE server_id = ?;", binds: [idStr])
-        runDelete("DELETE FROM folder_progress WHERE server_id = ?;", binds: [idStr])
         let prefix = "\(idStr)|%"
         runDelete("DELETE FROM favorites WHERE entry_id LIKE ?;", binds: [prefix])
-        runDelete("DELETE FROM history_items WHERE entry_id LIKE ?;", binds: [prefix])
     }
 
     // MARK: - Directory Cache
@@ -307,96 +287,7 @@ actor AppDatabase {
         exec("DELETE FROM directory_entries;")
     }
 
-    // MARK: - Folder Progress (Resume Reading)
-
-    func saveFolderProgress(_ progress: FolderProgress) {
-        guard let db else { return }
-        let sql = """
-        INSERT OR REPLACE INTO folder_progress
-        (id, server_id, share, folder_path, last_item_path, last_item_name, last_item_index, total_items, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
-
-        bindText(stmt, index: 1, value: progress.id)
-        bindText(stmt, index: 2, value: progress.serverID.uuidString)
-        bindText(stmt, index: 3, value: progress.share)
-        bindText(stmt, index: 4, value: SMBPath.normalize(progress.folderPath))
-        bindText(stmt, index: 5, value: SMBPath.normalize(progress.lastItemPath))
-        bindText(stmt, index: 6, value: progress.lastItemName)
-        sqlite3_bind_int64(stmt, 7, Int64(progress.lastItemIndex))
-        sqlite3_bind_int64(stmt, 8, Int64(progress.totalItems))
-        sqlite3_bind_double(stmt, 9, progress.updatedAt.timeIntervalSince1970)
-        sqlite3_step(stmt)
-    }
-
-    func fetchFolderProgress(serverID: UUID, share: String, folderPath: String) -> FolderProgress? {
-        guard let db else { return nil }
-        let clean = SMBPath.normalize(folderPath)
-        let id = "\(serverID.uuidString)|\(share)|\(clean)"
-        let sql = """
-        SELECT server_id, share, folder_path, last_item_path, last_item_name, last_item_index, total_items, updated_at
-        FROM folder_progress WHERE id = ? LIMIT 1;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(stmt) }
-
-        bindText(stmt, index: 1, value: id)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return readProgressRow(stmt)
-    }
-
-    func fetchRecentFolderProgress(limit: Int = 40) -> [FolderProgress] {
-        guard let db else { return [] }
-        let sql = """
-        SELECT server_id, share, folder_path, last_item_path, last_item_name, last_item_index, total_items, updated_at
-        FROM folder_progress
-        ORDER BY updated_at DESC
-        LIMIT ?;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_int64(stmt, 1, Int64(limit))
-        var results: [FolderProgress] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let item = readProgressRow(stmt) {
-                results.append(item)
-            }
-        }
-        return results
-    }
-
-    func deleteFolderProgress(id: String) {
-        runDelete("DELETE FROM folder_progress WHERE id = ?;", binds: [id])
-    }
-
-    private func readProgressRow(_ stmt: OpaquePointer?) -> FolderProgress? {
-        guard let sID = sqlite3_column_text(stmt, 0),
-              let uuid = UUID(uuidString: String(cString: sID)),
-              let shareC = sqlite3_column_text(stmt, 1),
-              let folderC = sqlite3_column_text(stmt, 2),
-              let itemPathC = sqlite3_column_text(stmt, 3),
-              let itemNameC = sqlite3_column_text(stmt, 4) else {
-            return nil
-        }
-        return FolderProgress(
-            serverID: uuid,
-            share: String(cString: shareC),
-            folderPath: String(cString: folderC),
-            lastItemPath: String(cString: itemPathC),
-            lastItemName: String(cString: itemNameC),
-            lastItemIndex: Int(sqlite3_column_int64(stmt, 5)),
-            totalItems: Int(sqlite3_column_int64(stmt, 6)),
-            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7))
-        )
-    }
-
-    // MARK: - Favorites
+    // MARK: - Favorites (Both Folders and Media)
 
     func fetchFavorites() -> [FavoriteRecord] {
         guard let db else { return [] }
@@ -453,62 +344,6 @@ actor AppDatabase {
         bindText(stmt, index: 2, value: json)
         sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
         sqlite3_step(stmt)
-    }
-
-    // MARK: - History
-
-    func recordHistory(entry: SMBEntry) {
-        guard let db,
-              let data = try? encoder.encode(entry),
-              let json = String(data: data, encoding: .utf8) else { return }
-
-        let sql = """
-        INSERT OR REPLACE INTO history_items (entry_id, entry_json, viewed_at)
-        VALUES (?, ?, ?);
-        """
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            bindText(stmt, index: 1, value: entry.id)
-            bindText(stmt, index: 2, value: json)
-            sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
-            sqlite3_step(stmt)
-            sqlite3_finalize(stmt)
-        }
-
-        // Keep history table bounded to most recent 500 items
-        exec("""
-        DELETE FROM history_items WHERE entry_id NOT IN (
-            SELECT entry_id FROM history_items ORDER BY viewed_at DESC LIMIT 500
-        );
-        """)
-    }
-
-    func fetchHistory(limit: Int = 200) -> [HistoryRecord] {
-        guard let db else { return [] }
-        let sql = "SELECT entry_json, viewed_at FROM history_items ORDER BY viewed_at DESC LIMIT ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_int64(stmt, 1, Int64(limit))
-        var records: [HistoryRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let jsonC = sqlite3_column_text(stmt, 0),
-                  let data = String(cString: jsonC).data(using: .utf8),
-                  let entry = try? decoder.decode(SMBEntry.self, from: data) else { continue }
-            let date = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1))
-            records.append(HistoryRecord(entry: entry, viewedAt: date))
-        }
-        return records
-    }
-
-    func deleteHistoryItem(entryID: String) {
-        runDelete("DELETE FROM history_items WHERE entry_id = ?;", binds: [entryID])
-    }
-
-    func clearHistory() {
-        exec("DELETE FROM history_items;")
-        exec("DELETE FROM folder_progress;")
     }
 
     // MARK: - SQLite Helpers

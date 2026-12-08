@@ -55,8 +55,7 @@ struct ShareListView: View {
                         value: LibraryRoute.folder(
                             server: server,
                             share: share.name,
-                            path: "",
-                            initialHighlightPath: nil
+                            path: ""
                         )
                     ) {
                         HStack(spacing: 14) {

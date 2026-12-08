@@ -34,11 +34,6 @@ private struct RootTabView: View {
                 .tabItem {
                     Label("收藏", systemImage: "heart.fill")
                 }
-
-            HistoryView()
-                .tabItem {
-                    Label("历史", systemImage: "clock.arrow.circlepath")
-                }
         }
     }
 }

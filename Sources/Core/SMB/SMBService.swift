@@ -356,45 +356,121 @@ actor SMBService {
         let cleanPath = SMBPath.normalize(path)
         let pool = poolFor(server: server, share: share)
 
-        let entries: [SMBEntry] = try await pool.withControlSlot(priority: priority) { slot in
+        return try await pool.withControlSlot(priority: priority) { slot in
             try await slot.performWithRetry { manager in
                 let rawItems = try await manager.contentsOfDirectory(atPath: cleanPath, recursive: recursive)
-                var parsed: [SMBEntry] = []
-                parsed.reserveCapacity(rawItems.count)
-
-                for dict in rawItems {
-                    guard let name = dict.name else { continue }
-                    let isDir = dict.isDirectory
-                    guard let kind = SMBEntry.classify(name: name, isDirectory: isDir) else { continue }
-
-                    let fullPath: String
-                    if recursive, let rawPath = dict.path {
-                        fullPath = SMBPath.normalize(rawPath)
-                    } else {
-                        fullPath = SMBPath.join(cleanPath, name)
-                    }
-                    let parentPath = SMBPath.parent(of: fullPath)
-                    let size = dict.fileSize ?? 0
-                    let modified = dict.contentModificationDate ?? dict.creationDate ?? Date.distantPast
-
-                    parsed.append(
-                        SMBEntry(
-                            serverID: server.id,
-                            share: share,
-                            path: fullPath,
-                            parentPath: parentPath,
-                            name: name,
-                            kind: kind,
-                            fileSize: size,
-                            modifiedAt: modified
-                        )
-                    )
-                }
-                return parsed
+                return Self.parseDirectoryItems(
+                    rawItems,
+                    serverID: server.id,
+                    share: share,
+                    basePath: cleanPath,
+                    recursive: recursive
+                )
             }
         }
+    }
 
-        return entries
+    /// Runs folder cover discovery on the concurrent data slot pool at `.high` priority so covers
+    /// resolve in parallel ahead of grid thumbnails without ever blocking the dedicated navigation control slot.
+    /// If a folder only contains subfolders, peeks up to 2 child folders one level deeper to find a cover image.
+    func discoverFolderCover(
+        server: SMBServer,
+        share: String,
+        folderPath: String
+    ) async throws -> (cover: SMBEntry?, directChildren: [SMBEntry]) {
+        guard !share.isEmpty else { throw SMBServiceError.emptyShareName }
+        let cleanPath = SMBPath.normalize(folderPath)
+        let pool = poolFor(server: server, share: share)
+
+        return try await pool.withDataSlot(priority: .high) { slot in
+            try await slot.performWithRetry { manager in
+                try Task.checkCancellation()
+                let rawItems = try await manager.contentsOfDirectory(atPath: cleanPath, recursive: false)
+                let children = Self.parseDirectoryItems(
+                    rawItems,
+                    serverID: server.id,
+                    share: share,
+                    basePath: cleanPath,
+                    recursive: false
+                )
+
+                if let directCover = children
+                    .filter(\.isMedia)
+                    .sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+                    .first {
+                    return (directCover, children)
+                }
+
+                // Fallback: folder contains only subfolders — check first few subfolders for a cover image
+                let nestedFolders = children
+                    .filter(\.isFolder)
+                    .sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+                    .prefix(3)
+
+                for sub in nestedFolders {
+                    try Task.checkCancellation()
+                    guard let subRaw = try? await manager.contentsOfDirectory(atPath: sub.path, recursive: false) else {
+                        continue
+                    }
+                    let subEntries = Self.parseDirectoryItems(
+                        subRaw,
+                        serverID: server.id,
+                        share: share,
+                        basePath: sub.path,
+                        recursive: false
+                    )
+                    if let nestedCover = subEntries
+                        .filter(\.isMedia)
+                        .sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+                        .first {
+                        return (nestedCover, children)
+                    }
+                }
+
+                return (nil, children)
+            }
+        }
+    }
+
+    private static func parseDirectoryItems(
+        _ rawItems: [[URLResourceKey: Any]],
+        serverID: UUID,
+        share: String,
+        basePath: String,
+        recursive: Bool
+    ) -> [SMBEntry] {
+        var parsed: [SMBEntry] = []
+        parsed.reserveCapacity(rawItems.count)
+
+        for dict in rawItems {
+            guard let name = dict.name else { continue }
+            let isDir = dict.isDirectory
+            guard let kind = SMBEntry.classify(name: name, isDirectory: isDir) else { continue }
+
+            let fullPath: String
+            if recursive, let rawPath = dict.path {
+                fullPath = SMBPath.normalize(rawPath)
+            } else {
+                fullPath = SMBPath.join(basePath, name)
+            }
+            let parentPath = SMBPath.parent(of: fullPath)
+            let size = dict.fileSize ?? 0
+            let modified = dict.contentModificationDate ?? dict.creationDate ?? Date.distantPast
+
+            parsed.append(
+                SMBEntry(
+                    serverID: serverID,
+                    share: share,
+                    path: fullPath,
+                    parentPath: parentPath,
+                    name: name,
+                    kind: kind,
+                    fileSize: size,
+                    modifiedAt: modified
+                )
+            )
+        }
+        return parsed
     }
 
     // MARK: - Streaming Read with Early Abort (for EXIF / GIF First-Frame Thumbnails)

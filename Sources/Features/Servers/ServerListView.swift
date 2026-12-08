@@ -2,7 +2,7 @@ import SwiftUI
 
 enum LibraryRoute: Hashable {
     case shareList(SMBServer)
-    case folder(server: SMBServer, share: String, path: String, initialHighlightPath: String?)
+    case folder(server: SMBServer, share: String, path: String)
 }
 
 private struct OpenLibraryRouteKey: EnvironmentKey {
@@ -55,12 +55,11 @@ struct ServerListView: View {
                 switch route {
                 case .shareList(let server):
                     ShareListView(server: server)
-                case .folder(let server, let share, let path, let highlight):
+                case .folder(let server, let share, let path):
                     FolderBrowserView(
                         server: server,
                         share: share,
-                        path: path,
-                        initialHighlightPath: highlight
+                        path: path
                     )
                 }
             }
@@ -190,49 +189,6 @@ struct ServerListView: View {
             } footer: {
                 Text("长按或左滑服务器可编辑配置或切换共享目录。")
             }
-
-            if !store.recentProgresses.isEmpty {
-                Section("继续浏览") {
-                    ForEach(store.recentProgresses.prefix(4)) { progress in
-                        if let server = store.server(for: progress.serverID) {
-                            Button {
-                                navigationPath.append(
-                                    LibraryRoute.folder(
-                                        server: server,
-                                        share: progress.share,
-                                        path: progress.folderPath,
-                                        initialHighlightPath: progress.lastItemPath
-                                    )
-                                )
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "clock.arrow.circlepath")
-                                        .font(.title3)
-                                        .foregroundStyle(.tint)
-                                        .frame(width: 30)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(progress.displayFolderName)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text("看到第 \(progress.lastItemIndex + 1)/\(progress.totalItems) 张 · \(progress.lastItemName)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-
-                                    Spacer()
-
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
         .listStyle(.insetGrouped)
     }
@@ -243,8 +199,7 @@ struct ServerListView: View {
                 LibraryRoute.folder(
                     server: server,
                     share: server.defaultShare,
-                    path: server.defaultSubpath,
-                    initialHighlightPath: nil
+                    path: server.defaultSubpath
                 )
             )
         } else {
