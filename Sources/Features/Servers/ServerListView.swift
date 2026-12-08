@@ -5,6 +5,17 @@ enum LibraryRoute: Hashable {
     case folder(server: SMBServer, share: String, path: String, initialHighlightPath: String?)
 }
 
+private struct OpenLibraryRouteKey: EnvironmentKey {
+    static let defaultValue: (LibraryRoute) -> Void = { _ in }
+}
+
+extension EnvironmentValues {
+    var openLibraryRoute: (LibraryRoute) -> Void {
+        get { self[OpenLibraryRouteKey.self] }
+        set { self[OpenLibraryRouteKey.self] = newValue }
+    }
+}
+
 struct ServerListView: View {
     @EnvironmentObject private var store: AppStore
     @State private var navigationPath = NavigationPath()
@@ -62,6 +73,9 @@ struct ServerListView: View {
             .sheet(isPresented: $showingSettings) {
                 SettingsView()
             }
+        }
+        .environment(\.openLibraryRoute) { route in
+            navigationPath.append(route)
         }
     }
 

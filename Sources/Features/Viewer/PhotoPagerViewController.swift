@@ -1,11 +1,26 @@
 import SwiftUI
 import UIKit
 
+/// Lightweight imperative bridge allowing the bottom thumbnail scrubber to drive the UIPageViewController smoothly.
+@MainActor
+final class PhotoPagerControllerBridge: ObservableObject {
+    weak var controller: PhotoPagerContainerController?
+
+    func jumpTo(index: Int, deferFullLoad: Bool) {
+        controller?.jumpToPage(at: index, deferFullLoad: deferFullLoad)
+    }
+
+    func commitActivePageFullLoad() {
+        controller?.commitActivePageFullLoad()
+    }
+}
+
 struct PhotoPagerRepresentable: UIViewControllerRepresentable {
     let items: [SMBEntry]
     let initialIndex: Int
     let serverResolver: (UUID) -> SMBServer?
     let preloadCount: Int
+    let bridge: PhotoPagerControllerBridge
 
     let onPageChanged: (Int) -> Void
     let onToggleChrome: () -> Void
@@ -23,10 +38,12 @@ struct PhotoPagerRepresentable: UIViewControllerRepresentable {
         vc.onToggleChrome = onToggleChrome
         vc.onDismiss = onDismiss
         vc.onActiveFileReady = onActiveFileReady
+        bridge.controller = vc
         return vc
     }
 
     func updateUIViewController(_ uiViewController: PhotoPagerContainerController, context: Context) {
+        bridge.controller = uiViewController
         uiViewController.onPageChanged = onPageChanged
         uiViewController.onToggleChrome = onToggleChrome
         uiViewController.onDismiss = onDismiss
@@ -104,11 +121,46 @@ final class PhotoPagerContainerController: UIViewController {
         pageVC.view.addGestureRecognizer(dismissPanGesture)
     }
 
-    private func makePage(at index: Int) -> PhotoPageViewController? {
+    func jumpToPage(at index: Int, deferFullLoad: Bool) {
+        guard items.indices.contains(index) else { return }
+        if index == currentIndex {
+            if !deferFullLoad {
+                commitActivePageFullLoad()
+            }
+            return
+        }
+        currentIndex = index
+        if deferFullLoad {
+            MediaPipeline.shared.cancelAllPreloads()
+        }
+        if let targetPage = makePage(at: index, deferFullLoad: deferFullLoad) {
+            pageVC.setViewControllers([targetPage], direction: .forward, animated: false)
+            if !deferFullLoad {
+                scheduleAdjacentPreloads(around: index)
+            }
+        }
+    }
+
+    func commitActivePageFullLoad() {
+        if let active = pageVC.viewControllers?.first as? PhotoPageViewController {
+            active.triggerFullLoadIfNeeded()
+            if let url = active.loadedFileURL {
+                onActiveFileReady?(active.pageIndex, url)
+            }
+        }
+        scheduleAdjacentPreloads(around: currentIndex)
+    }
+
+    private func makePage(at index: Int, deferFullLoad: Bool = false) -> PhotoPageViewController? {
         guard items.indices.contains(index) else { return nil }
         let entry = items[index]
         let server = serverResolver(entry.serverID)
-        let page = PhotoPageViewController(pageIndex: index, entry: entry, server: server)
+        let page = PhotoPageViewController(
+            pageIndex: index,
+            entry: entry,
+            server: server,
+            deferFullLoad: deferFullLoad
+        )
         page.onSingleTap = { [weak self] in
             self?.onToggleChrome?()
         }

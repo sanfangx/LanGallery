@@ -10,6 +10,7 @@ struct HistoryView: View {
         var id: String { rawValue }
     }
 
+    @State private var navigationPath = NavigationPath()
     @State private var selectedSegment: Segment = .folders
     @State private var showingClearAlert = false
     @State private var viewerPresentation: ViewerPresentation?
@@ -17,7 +18,7 @@ struct HistoryView: View {
     @State private var toastMessage: String?
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             VStack(spacing: 0) {
                 Picker("历史类型", selection: $selectedSegment) {
                     ForEach(Segment.allCases) { seg in
@@ -85,6 +86,9 @@ struct HistoryView: View {
                 )
                 .environmentObject(store)
             }
+        }
+        .environment(\.openLibraryRoute) { route in
+            navigationPath.append(route)
         }
     }
 

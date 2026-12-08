@@ -4,6 +4,8 @@ final class PhotoPageViewController: UIViewController {
     let pageIndex: Int
     let entry: SMBEntry
     let server: SMBServer?
+    private var deferFullLoad: Bool
+    private var didStartFullLoad = false
 
     var onSingleTap: (() -> Void)?
     var onLoadedFileURL: ((URL) -> Void)?
@@ -29,10 +31,11 @@ final class PhotoPageViewController: UIViewController {
         scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
     }
 
-    init(pageIndex: Int, entry: SMBEntry, server: SMBServer?) {
+    init(pageIndex: Int, entry: SMBEntry, server: SMBServer?, deferFullLoad: Bool = false) {
         self.pageIndex = pageIndex
         self.entry = entry
         self.server = server
+        self.deferFullLoad = deferFullLoad
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -208,6 +211,15 @@ final class PhotoPageViewController: UIViewController {
     }
 
     @objc private func handleRetry() {
+        deferFullLoad = false
+        didStartFullLoad = false
+        startLoadingMedia()
+    }
+
+    /// Called when user finishes scrubbing the bottom thumbnail bar so this page upgrades from preview to full-res/GIF.
+    func triggerFullLoadIfNeeded() {
+        deferFullLoad = false
+        guard loadedFileURL == nil, !didStartFullLoad else { return }
         startLoadingMedia()
     }
 
@@ -226,10 +238,15 @@ final class PhotoPageViewController: UIViewController {
             layoutMediaContainerForCurrentBounds()
         }
 
+        let shouldFetchRemoteFull = !deferFullLoad
+        if shouldFetchRemoteFull {
+            didStartFullLoad = true
+        }
+
         loadTask = Task { [weak self] in
             guard let self else { return }
 
-            // If not in L1, grab L2 disk thumbnail fast while full image downloads
+            // If not in L1, grab L2 disk thumbnail fast (instant local read even during fast scrub)
             if self.imageView.image == nil,
                let diskThumb = try? await MediaPipeline.shared.thumbnail(for: self.entry, server: nil, priority: .high) {
                 guard !Task.isCancelled else { return }
@@ -238,10 +255,23 @@ final class PhotoPageViewController: UIViewController {
                 self.layoutMediaContainerForCurrentBounds()
             }
 
-            // Check cached full image first (instant, no spinner)
+            // Check cached full image first (instant, no spinner — also works during scrubbing!)
             if let cachedURL = await MediaPipeline.shared.cachedFullImageURL(for: self.entry) {
                 guard !Task.isCancelled else { return }
                 await self.displayLoadedFile(at: cachedURL)
+                return
+            }
+
+            // While user is rapidly scrubbing across thumbnails, stop here until scrubbing settles
+            guard shouldFetchRemoteFull else {
+                // If no local thumb yet, fetch a tiny thumbnail preview from SMB if needed
+                if self.imageView.image == nil, let server = self.server,
+                   let remoteThumb = try? await MediaPipeline.shared.thumbnail(for: self.entry, server: server, priority: .normal) {
+                    guard !Task.isCancelled else { return }
+                    self.imageView.image = remoteThumb
+                    self.mediaPixelSize = remoteThumb.size
+                    self.layoutMediaContainerForCurrentBounds()
+                }
                 return
             }
 

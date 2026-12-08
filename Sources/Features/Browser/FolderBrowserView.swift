@@ -8,6 +8,7 @@ struct ViewerPresentation: Identifiable {
 }
 
 struct FolderBrowserView: View {
+    @Environment(\.openLibraryRoute) private var openLibraryRoute
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var settings = AppSettings.shared
     @StateObject private var viewModel: FolderBrowserViewModel
@@ -100,17 +101,11 @@ struct FolderBrowserView: View {
             await viewModel.loadInitial()
             applyInitialHighlightIfNeeded()
         }
+        .onDisappear {
+            viewModel.cancelBackgroundCoverPeeks()
+        }
         .onChange(of: viewModel.rawEntries.count) { _ in
             applyInitialHighlightIfNeeded()
-        }
-        .navigationDestination(isPresented: $isSubfolderActive) {
-            if let folder = selectedSubfolder {
-                FolderBrowserView(
-                    server: viewModel.server,
-                    share: viewModel.share,
-                    path: folder.path
-                )
-            }
         }
         .fullScreenCover(item: $viewerPresentation, onDismiss: {
             Task { await viewModel.refreshSavedProgress() }
@@ -181,8 +176,15 @@ struct FolderBrowserView: View {
                 columns: $settings.gridColumns,
                 scrollToEntryID: $scrollTargetID,
                 onSelectFolder: { folder in
-                    selectedSubfolder = folder
-                    isSubfolderActive = true
+                    viewModel.cancelBackgroundCoverPeeks()
+                    openLibraryRoute(
+                        .folder(
+                            server: viewModel.server,
+                            share: viewModel.share,
+                            path: folder.path,
+                            initialHighlightPath: nil
+                        )
+                    )
                 },
                 onSelectMedia: { index, _ in
                     viewerPresentation = ViewerPresentation(
@@ -203,9 +205,6 @@ struct FolderBrowserView: View {
             )
         }
     }
-
-    @State private var selectedSubfolder: SMBEntry?
-    @State private var isSubfolderActive = false
 
     private var statusHeaderBar: some View {
         HStack(spacing: 8) {
@@ -249,7 +248,7 @@ struct FolderBrowserView: View {
         var parts: [String] = []
         let folderCount = viewModel.filteredFolders.count
         let mediaCount = viewModel.filteredMedia.count
-        let gifCount = viewModel.filteredMedia.reduce(0) { $0 + ($1.isGIF ? 1 : 0) }
+        let gifCount = viewModel.filteredGIFCount
         if folderCount > 0 { parts.append("\(folderCount) 个文件夹") }
         if mediaCount > 0 {
             if gifCount > 0 {

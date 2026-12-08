@@ -6,23 +6,37 @@ final class FolderBrowserViewModel: ObservableObject {
     let share: String
     let path: String
 
-    @Published private(set) var rawEntries: [SMBEntry] = []
+    @Published private(set) var rawEntries: [SMBEntry] = [] {
+        didSet { recomputeFilteredLists() }
+    }
+    @Published private(set) var filteredFolders: [SMBEntry] = []
+    @Published private(set) var filteredMedia: [SMBEntry] = []
+    @Published private(set) var filteredGIFCount: Int = 0
+
     @Published private(set) var folderCovers: [String: SMBEntry] = [:]
     @Published private(set) var folderChildCounts: [String: Int] = [:]
     @Published private(set) var savedProgress: FolderProgress?
     @Published var isResumeBannerDismissed = false
 
-    @Published var sortOption: SortOption
-    @Published var mediaFilter: MediaFilter = .all
-    @Published var searchText: String = ""
-    @Published var includeSubfolders: Bool = false
+    @Published var sortOption: SortOption {
+        didSet { recomputeFilteredLists() }
+    }
+    @Published var mediaFilter: MediaFilter = .all {
+        didSet { recomputeFilteredLists() }
+    }
+    @Published var searchText: String = "" {
+        didSet { recomputeFilteredLists() }
+    }
+    @Published var includeSubfolders: Bool = false {
+        didSet { recomputeFilteredLists() }
+    }
 
     @Published private(set) var isSyncing = false
     @Published private(set) var hasLoadedOnce = false
     @Published private(set) var errorMessage: String?
 
     private var syncTask: Task<Void, Never>?
-    private var coverTasks: [String: Task<Void, Never>] = [:]
+    private var coverPeekTask: Task<Void, Never>?
 
     init(server: SMBServer, share: String, path: String) {
         self.server = server
@@ -33,42 +47,42 @@ final class FolderBrowserViewModel: ObservableObject {
 
     deinit {
         syncTask?.cancel()
-        for task in coverTasks.values {
-            task.cancel()
-        }
+        coverPeekTask?.cancel()
     }
 
     var displayTitle: String {
         SMBPath.displayTitle(share: share, path: path)
     }
 
-    var filteredFolders: [SMBEntry] {
-        guard !includeSubfolders else { return [] }
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = rawEntries.filter { entry in
-            guard entry.isFolder else { return false }
-            if query.isEmpty { return true }
-            return entry.name.lowercased().contains(query)
-        }
-        return base.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    func cancelBackgroundCoverPeeks() {
+        coverPeekTask?.cancel()
+        coverPeekTask = nil
     }
 
-    var filteredMedia: [SMBEntry] {
+    private func recomputeFilteredLists() {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = rawEntries.filter { entry in
+
+        if includeSubfolders {
+            filteredFolders = []
+        } else {
+            let folders = rawEntries.filter { entry in
+                guard entry.isFolder else { return false }
+                if query.isEmpty { return true }
+                return entry.name.lowercased().contains(query)
+            }
+            filteredFolders = folders.sorted {
+                $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+        }
+
+        let media = rawEntries.filter { entry in
             guard mediaFilter.matches(entry) else { return false }
             if query.isEmpty { return true }
             return entry.name.lowercased().contains(query)
         }
-        return sortOption.sort(base)
-    }
-
-    var totalMediaCount: Int {
-        rawEntries.reduce(0) { $0 + ($1.isMedia ? 1 : 0) }
-    }
-
-    var totalGIFCount: Int {
-        rawEntries.reduce(0) { $0 + ($1.isGIF ? 1 : 0) }
+        let sortedMedia = sortOption.sort(media)
+        filteredMedia = sortedMedia
+        filteredGIFCount = sortedMedia.reduce(0) { $0 + ($1.isGIF ? 1 : 0) }
     }
 
     func loadInitial() async {
@@ -82,7 +96,7 @@ final class FolderBrowserViewModel: ObservableObject {
             if !cached.isEmpty {
                 rawEntries = cached
                 hasLoadedOnce = true
-                await refreshCachedFolderMetadata(for: cached.filter(\.isFolder))
+                await loadCachedFolderMetadata(for: cached.filter(\.isFolder))
             }
         }
 
@@ -100,6 +114,7 @@ final class FolderBrowserViewModel: ObservableObject {
     func toggleIncludeSubfolders(_ newValue: Bool) {
         guard includeSubfolders != newValue else { return }
         includeSubfolders = newValue
+        cancelBackgroundCoverPeeks()
         syncTask?.cancel()
         syncTask = Task {
             await syncFromSMB()
@@ -119,7 +134,8 @@ final class FolderBrowserViewModel: ObservableObject {
                 server: server,
                 share: share,
                 path: path,
-                recursive: includeSubfolders
+                recursive: includeSubfolders,
+                priority: .high
             )
             try Task.checkCancellation()
             rawEntries = liveEntries
@@ -132,7 +148,8 @@ final class FolderBrowserViewModel: ObservableObject {
                     parentPath: path
                 )
                 let subFolders = liveEntries.filter(\.isFolder)
-                await refreshCachedFolderMetadata(for: subFolders)
+                await loadCachedFolderMetadata(for: subFolders)
+                scheduleSequentialCoverPeeks(for: subFolders)
             }
         } catch is CancellationError {
             return
@@ -153,8 +170,7 @@ final class FolderBrowserViewModel: ObservableObject {
         )
     }
 
-    /// Resolves cached cover image & child count for visible subfolder cards, falling back to a lightweight SMB peek.
-    private func refreshCachedFolderMetadata(for folders: [SMBEntry]) async {
+    private func loadCachedFolderMetadata(for folders: [SMBEntry]) async {
         for folder in folders {
             if let cover = await AppDatabase.shared.fetchFirstCachedMedia(
                 serverID: server.id,
@@ -171,36 +187,51 @@ final class FolderBrowserViewModel: ObservableObject {
                 folderChildCounts[folder.path] = count
             }
         }
+    }
 
-        // Gently peek first few uncached subfolders at low priority so folder cards look alive
-        let uncached = folders.filter { folderCovers[$0.path] == nil }.prefix(8)
-        for folder in uncached {
-            guard coverTasks[folder.path] == nil else { continue }
-            coverTasks[folder.path] = Task.detached(priority: .utility) { [weak self, server, share] in
-                guard let self else { return }
+    /// Sequentially peeks up to 6 uncached subfolders at `.low` priority so active navigation is never blocked.
+    private func scheduleSequentialCoverPeeks(for folders: [SMBEntry]) {
+        cancelBackgroundCoverPeeks()
+        let uncached = Array(folders.filter { folderCovers[$0.path] == nil }.prefix(6))
+        guard !uncached.isEmpty else { return }
+
+        let targetServer = server
+        let targetShare = share
+
+        coverPeekTask = Task.detached(priority: .utility) { [weak self] in
+            for folder in uncached {
+                if Task.isCancelled { return }
                 guard let children = try? await SMBService.shared.listDirectory(
-                    server: server,
-                    share: share,
+                    server: targetServer,
+                    share: targetShare,
                     path: folder.path,
-                    recursive: false
-                ) else { return }
+                    recursive: false,
+                    priority: .low
+                ) else {
+                    if Task.isCancelled { return }
+                    continue
+                }
+                if Task.isCancelled { return }
+
                 await AppDatabase.shared.replaceCachedEntries(
                     children,
-                    serverID: server.id,
-                    share: share,
+                    serverID: targetServer.id,
+                    share: targetShare,
                     parentPath: folder.path
                 )
+
                 let firstMedia = children
                     .filter(\.isMedia)
                     .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                     .first
                 let totalCount = children.count
-                await MainActor.run {
+
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
                     self.folderChildCounts[folder.path] = totalCount
                     if let firstMedia {
                         self.folderCovers[folder.path] = firstMedia
                     }
-                    self.coverTasks.removeValue(forKey: folder.path)
                 }
             }
         }

@@ -92,6 +92,8 @@ final class MediaGridViewController: UIViewController {
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Section, GridItem>!
     private var prefetchTasks: [IndexPath: Task<Void, Never>] = [:]
+    private var lastFolderTapTime: TimeInterval = 0
+    private var hasAppliedInitialSnapshot = false
     private var pinchCooldown = false
     private let haptic = UIImpactFeedbackGenerator(style: .light)
 
@@ -174,15 +176,49 @@ final class MediaGridViewController: UIViewController {
         mediaItems: [SMBEntry],
         favoriteIDs: Set<String>
     ) {
+        let listsUnchanged = hasAppliedInitialSnapshot
+            && self.folders == folders
+            && self.mediaItems == mediaItems
+
         let oldCovers = self.folderCovers
         let oldCounts = self.folderChildCounts
         let oldFavs = self.favoriteIDs
+
+        if listsUnchanged
+            && oldCovers == folderCovers
+            && oldCounts == folderChildCounts
+            && oldFavs == favoriteIDs {
+            return
+        }
 
         self.folders = folders
         self.folderCovers = folderCovers
         self.folderChildCounts = folderChildCounts
         self.mediaItems = mediaItems
         self.favoriteIDs = favoriteIDs
+        self.hasAppliedInitialSnapshot = true
+
+        // Fast path: only covers, counts, or favorite badges changed (avoid rebuilding 10k snapshot!)
+        if listsUnchanged {
+            var toReconfigure: [GridItem] = []
+            for folder in folders {
+                if oldCovers[folder.path] != folderCovers[folder.path]
+                    || oldCounts[folder.path] != folderChildCounts[folder.path] {
+                    toReconfigure.append(.folder(folder))
+                }
+            }
+            if oldFavs != favoriteIDs {
+                let changed = oldFavs.symmetricDifference(favoriteIDs)
+                for item in mediaItems where changed.contains(item.id) {
+                    toReconfigure.append(.media(item))
+                }
+            }
+            guard !toReconfigure.isEmpty else { return }
+            var snapshot = dataSource.snapshot()
+            snapshot.reconfigureItems(toReconfigure)
+            dataSource.apply(snapshot, animatingDifferences: false)
+            return
+        }
 
         var snapshot = NSDiffableDataSourceSnapshot<Section, GridItem>()
         if !folders.isEmpty {
@@ -194,35 +230,19 @@ final class MediaGridViewController: UIViewController {
             snapshot.appendItems(mediaItems.map { .media($0) }, toSection: .media)
         }
 
-        // Reconfigure visible folder cards if their cover or count arrived asynchronously
-        var foldersToReconfigure: [GridItem] = []
+        // Reconfigure any already-present folder cards whose cover/count updated alongside list changes
+        var toReconfigure: [GridItem] = []
         for folder in folders {
             if oldCovers[folder.path] != folderCovers[folder.path]
                 || oldCounts[folder.path] != folderChildCounts[folder.path] {
-                foldersToReconfigure.append(.folder(folder))
+                toReconfigure.append(.folder(folder))
             }
         }
-
-        // Reconfigure media cells whose favorite badge toggled
-        var mediaToReconfigure: [GridItem] = []
-        if oldFavs != favoriteIDs {
-            let changed = oldFavs.symmetricDifference(favoriteIDs)
-            for item in mediaItems where changed.contains(item.id) {
-                mediaToReconfigure.append(.media(item))
-            }
+        if !toReconfigure.isEmpty {
+            snapshot.reconfigureItems(toReconfigure)
         }
 
         dataSource.apply(snapshot, animatingDifferences: false)
-
-        if !foldersToReconfigure.isEmpty || !mediaToReconfigure.isEmpty {
-            var updated = dataSource.snapshot()
-            let existingSet = Set(updated.itemIdentifiers)
-            let validReconfig = (foldersToReconfigure + mediaToReconfigure).filter { existingSet.contains($0) }
-            if !validReconfig.isEmpty {
-                updated.reconfigureItems(validReconfig)
-                dataSource.apply(updated, animatingDifferences: false)
-            }
-        }
     }
 
     func updateColumns(_ newColumns: Int, animated: Bool) {
@@ -357,9 +377,13 @@ final class MediaGridViewController: UIViewController {
 
 extension MediaGridViewController: UICollectionViewDelegate {
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        collectionView.deselectItem(at: indexPath, animated: true)
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
         switch item {
         case .folder(let folder):
+            let now = CACurrentMediaTime()
+            guard now - lastFolderTapTime > 0.35 else { return }
+            lastFolderTapTime = now
             onSelectFolder?(folder)
         case .media(let media):
             if let idx = mediaItems.firstIndex(of: media) {

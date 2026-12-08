@@ -109,7 +109,7 @@ private actor ShareConnectionPool {
 
     private let controlSlot: SMBSlot
     private var controlInUse = false
-    private var controlWaiters: [(id: UUID, continuation: CheckedContinuation<SMBSlot, Error>)] = []
+    private var controlWaiters: [Waiter] = []
 
     private var allDataSlots: [SMBSlot] = []
     private var idleDataSlots: [SMBSlot] = []
@@ -142,8 +142,11 @@ private actor ShareConnectionPool {
         idleDataSlots.removeAll()
     }
 
-    func withControlSlot<T>(_ operation: (SMBSlot) async throws -> T) async throws -> T {
-        let slot = try await acquireControlSlot()
+    func withControlSlot<T>(
+        priority: SMBTaskPriority = .high,
+        _ operation: (SMBSlot) async throws -> T
+    ) async throws -> T {
+        let slot = try await acquireControlSlot(priority: priority)
         defer { releaseControlSlot() }
         return try await operation(slot)
     }
@@ -157,7 +160,7 @@ private actor ShareConnectionPool {
         return try await operation(slot)
     }
 
-    private func acquireControlSlot() async throws -> SMBSlot {
+    private func acquireControlSlot(priority: SMBTaskPriority) async throws -> SMBSlot {
         try Task.checkCancellation()
         if !controlInUse {
             controlInUse = true
@@ -170,7 +173,12 @@ private actor ShareConnectionPool {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                controlWaiters.append((id: waiterID, continuation: continuation))
+                let waiter = Waiter(id: waiterID, priority: priority, continuation: continuation)
+                if let idx = controlWaiters.firstIndex(where: { $0.priority < priority }) {
+                    controlWaiters.insert(waiter, at: idx)
+                } else {
+                    controlWaiters.append(waiter)
+                }
             }
         } onCancel: {
             Task {
@@ -341,13 +349,14 @@ actor SMBService {
         server: SMBServer,
         share: String,
         path: String,
-        recursive: Bool = false
+        recursive: Bool = false,
+        priority: SMBTaskPriority = .high
     ) async throws -> [SMBEntry] {
         guard !share.isEmpty else { throw SMBServiceError.emptyShareName }
         let cleanPath = SMBPath.normalize(path)
         let pool = poolFor(server: server, share: share)
 
-        let entries: [SMBEntry] = try await pool.withControlSlot { slot in
+        let entries: [SMBEntry] = try await pool.withControlSlot(priority: priority) { slot in
             try await slot.performWithRetry { manager in
                 let rawItems = try await manager.contentsOfDirectory(atPath: cleanPath, recursive: recursive)
                 var parsed: [SMBEntry] = []
@@ -359,7 +368,7 @@ actor SMBService {
                     guard let kind = SMBEntry.classify(name: name, isDirectory: isDir) else { continue }
 
                     let fullPath: String
-                    if let rawPath = dict.path {
+                    if recursive, let rawPath = dict.path {
                         fullPath = SMBPath.normalize(rawPath)
                     } else {
                         fullPath = SMBPath.join(cleanPath, name)

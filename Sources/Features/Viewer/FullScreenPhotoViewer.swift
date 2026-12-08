@@ -10,6 +10,7 @@ struct FullScreenPhotoViewer: View {
     let initialIndex: Int
     let folderPathForProgress: String?
 
+    @StateObject private var pagerBridge = PhotoPagerControllerBridge()
     @State private var currentIndex: Int
     @State private var showChrome = true
     @State private var showingInfoSheet = false
@@ -37,6 +38,7 @@ struct FullScreenPhotoViewer: View {
                 initialIndex: initialIndex,
                 serverResolver: { id in store.server(for: id) },
                 preloadCount: settings.preloadAdjacentCount,
+                bridge: pagerBridge,
                 onPageChanged: { newIndex in
                     currentIndex = newIndex
                     recordCurrentViewed(index: newIndex)
@@ -55,14 +57,13 @@ struct FullScreenPhotoViewer: View {
             )
             .ignoresSafeArea()
 
-            if showChrome {
-                VStack(spacing: 0) {
-                    topOverlayBar
-                    Spacer()
-                    bottomOverlayBar
-                }
-                .transition(.opacity)
+            VStack(spacing: 0) {
+                topOverlayBar
+                Spacer()
+                bottomOverlayBar
             }
+            .opacity(showChrome ? 1 : 0)
+            .allowsHitTesting(showChrome)
 
             if let toastText {
                 VStack {
@@ -73,7 +74,7 @@ struct FullScreenPhotoViewer: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                         .background(Color.black.opacity(0.82), in: Capsule())
-                        .padding(.bottom, showChrome ? 92 : 34)
+                        .padding(.bottom, showChrome ? (items.count > 1 ? 150 : 92) : 34)
                 }
                 .transition(.opacity)
                 .allowsHitTesting(false)
@@ -165,67 +166,92 @@ struct FullScreenPhotoViewer: View {
     }
 
     private var bottomOverlayBar: some View {
-        HStack {
-            if let entry = currentEntry {
-                let fav = store.isFavorite(entry)
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    store.toggleFavorite(entry)
-                    showToast(fav ? "已移出收藏" : "已加入收藏")
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: fav ? "heart.fill" : "heart")
-                            .font(.system(size: 21))
-                            .foregroundStyle(fav ? Color.red : Color.white)
-                        Text(fav ? "已收藏" : "收藏")
-                            .font(.caption2)
-                            .foregroundStyle(Color.white.opacity(0.9))
+        VStack(spacing: 10) {
+            if items.count > 1 {
+                PhotoThumbnailScrubberView(
+                    items: items,
+                    currentIndex: currentIndex,
+                    serverResolver: { id in store.server(for: id) },
+                    onScrubIndex: { idx in
+                        currentIndex = idx
+                        pagerBridge.jumpTo(index: idx, deferFullLoad: true)
+                    },
+                    onScrubSettled: { idx in
+                        currentIndex = idx
+                        pagerBridge.jumpTo(index: idx, deferFullLoad: false)
+                        recordCurrentViewed(index: idx)
+                    },
+                    onTapIndex: { idx in
+                        currentIndex = idx
+                        pagerBridge.jumpTo(index: idx, deferFullLoad: false)
+                        recordCurrentViewed(index: idx)
                     }
-                    .frame(maxWidth: .infinity)
-                }
+                )
+                .frame(height: 50)
+            }
 
-                Button {
-                    saveCurrentToPhotos()
-                } label: {
-                    VStack(spacing: 4) {
-                        if isSaving {
-                            ProgressView()
-                                .tint(.white)
-                                .frame(height: 24)
-                        } else {
-                            Image(systemName: "square.and.arrow.down")
+            HStack {
+                if let entry = currentEntry {
+                    let fav = store.isFavorite(entry)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        store.toggleFavorite(entry)
+                        showToast(fav ? "已移出收藏" : "已加入收藏")
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: fav ? "heart.fill" : "heart")
+                                .font(.system(size: 21))
+                                .foregroundStyle(fav ? Color.red : Color.white)
+                            Text(fav ? "已收藏" : "收藏")
+                                .font(.caption2)
+                                .foregroundStyle(Color.white.opacity(0.9))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+
+                    Button {
+                        saveCurrentToPhotos()
+                    } label: {
+                        VStack(spacing: 4) {
+                            if isSaving {
+                                ProgressView()
+                                    .tint(.white)
+                                    .frame(height: 24)
+                            } else {
+                                Image(systemName: "square.and.arrow.down")
+                                    .font(.system(size: 21))
+                                    .foregroundStyle(Color.white)
+                            }
+                            Text(entry.isGIF ? "存 GIF" : "存原图")
+                                .font(.caption2)
+                                .foregroundStyle(Color.white.opacity(0.9))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .disabled(isSaving)
+
+                    Button {
+                        shareCurrentFile()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.up")
                                 .font(.system(size: 21))
                                 .foregroundStyle(Color.white)
+                            Text("分享")
+                                .font(.caption2)
+                                .foregroundStyle(Color.white.opacity(0.9))
                         }
-                        Text(entry.isGIF ? "存 GIF" : "存原图")
-                            .font(.caption2)
-                            .foregroundStyle(Color.white.opacity(0.9))
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: .infinity)
-                }
-                .disabled(isSaving)
-
-                Button {
-                    shareCurrentFile()
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 21))
-                            .foregroundStyle(Color.white)
-                        Text("分享")
-                            .font(.caption2)
-                            .foregroundStyle(Color.white.opacity(0.9))
-                    }
-                    .frame(maxWidth: .infinity)
                 }
             }
+            .padding(.horizontal, 24)
         }
-        .padding(.horizontal, 24)
         .padding(.top, 14)
-        .padding(.bottom, 14)
+        .padding(.bottom, 12)
         .background(
             LinearGradient(
-                colors: [.black.opacity(0.0), .black.opacity(0.75)],
+                colors: [.black.opacity(0.0), .black.opacity(0.68), .black.opacity(0.84)],
                 startPoint: .top,
                 endPoint: .bottom
             )
